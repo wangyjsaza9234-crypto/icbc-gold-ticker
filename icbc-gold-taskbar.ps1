@@ -10,7 +10,7 @@
       -Test 参数只取一次行情并打印，不启动界面。
       -SelfTest 构建界面并取一次行情后退出，用于自检。
 #>
-param([switch]$Test, [switch]$SelfTest, [double]$SelfTestLast = -1, [switch]$SelfTestTrend)
+param([switch]$Test, [switch]$SelfTest, [double]$SelfTestLast = -1, [switch]$SelfTestTrend, [switch]$SelfTestReset)
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -27,6 +27,8 @@ $Script:TrendCount = 0
 $trendCellPanels = @()
 $Script:IntervalItems = @()
 $Script:BorderColor = [Drawing.Color]::FromArgb(72, 72, 84)
+$Script:AlertState = 'none'
+$Script:AlertFlag = ''
 
 function Load-Config {
     $cfg = [pscustomobject]@{
@@ -306,7 +308,9 @@ function Show-AlertSettings {
         $Script:Config.LowAlertOn = [bool]$chkLow.Checked
         Save-Config
         $sf.Close()
-        Update-UI
+        # 修改设置后重置预警显示：边框恢复默认，当前价作为新基线，
+        # 不再延续之前挂着的红/绿边框，直到下次真正跨入预警区间。
+        Reset-AlertState
     }.GetNewClosure())
     $sf.Controls.Add($btnOk)
 
@@ -346,6 +350,34 @@ function Add-Trend {
     Render-Trend
 }
 
+function Get-AlertLevel {
+    param([double]$Price)
+    if ($Script:Config.HighAlertOn -and $null -ne $Script:Config.HighAlert -and $Price -gt [double]$Script:Config.HighAlert) { return 'high' }
+    if ($Script:Config.LowAlertOn -and $null -ne $Script:Config.LowAlert -and $Price -lt [double]$Script:Config.LowAlert) { return 'low' }
+    return 'none'
+}
+
+function Apply-AlertLevel {
+    param([string]$Level)
+    switch ($Level) {
+        'high' { $Script:BorderColor = [Drawing.Color]::FromArgb(255, 70, 70); $Script:AlertFlag = ' · 高位预警' }
+        'low'  { $Script:BorderColor = [Drawing.Color]::FromArgb(60, 200, 120); $Script:AlertFlag = ' · 低位预警' }
+        default { $Script:BorderColor = [Drawing.Color]::FromArgb(72, 72, 84); $Script:AlertFlag = '' }
+    }
+    $borderPanel.Invalidate()
+}
+
+# 改设置后重置：以当前价作为新基线，清掉当前预警显示，边框回默认；
+# 当前已满足的条件不再算新预警，只有价格离开后再跨入才重新上色。
+function Reset-AlertState {
+    if ($null -ne $Script:LastPrice) { $Script:AlertState = Get-AlertLevel -Price $Script:LastPrice }
+    else { $Script:AlertState = 'none' }
+    $Script:BorderColor = [Drawing.Color]::FromArgb(72, 72, 84)
+    $Script:AlertFlag = ''
+    $borderPanel.Invalidate()
+    $lblTime.Text = $lblTime.Text -replace ' · (高位|低位)预警$', ''
+}
+
 function Update-UI {
     try {
         $q = Get-IcbcAccumulationGold
@@ -366,23 +398,19 @@ function Update-UI {
         Add-Trend -Trend $trend
         $Script:LastPrice = $q.Active
 
-        $edge = [Drawing.Color]::FromArgb(72, 72, 84)
-        $flag = ''
-        if ($Script:Config.HighAlertOn -and $null -ne $Script:Config.HighAlert -and $q.Active -gt [double]$Script:Config.HighAlert) {
-            $edge = [Drawing.Color]::FromArgb(255, 70, 70)
-            $flag = ' · 高位预警'
-        } elseif ($Script:Config.LowAlertOn -and $null -ne $Script:Config.LowAlert -and $q.Active -lt [double]$Script:Config.LowAlert) {
-            $edge = [Drawing.Color]::FromArgb(60, 200, 120)
-            $flag = ' · 低位预警'
+        # 边框只在预警状态发生转换时更新：从非预警跨入预警才上色，
+        # 持续处于同一预警区间不再重复刷新（避免改设置后绿色一直挂着）。
+        $level = Get-AlertLevel -Price $q.Active
+        if ($level -ne $Script:AlertState) {
+            $Script:AlertState = $level
+            Apply-AlertLevel -Level $level
         }
-        $Script:BorderColor = $edge
-        $borderPanel.Invalidate()
 
         $lblPrice.Text = $q.Active.ToString('0.00')
         $lblDetail.Text = ('定期 {0:N2}   赎回 {1:N2}' -f $q.Regular, $q.Sell)
         $lblRange.Text = ('高 {0:N2}   低 {1:N2}' -f $q.High, $q.Low)
         $shortTime = if ($q.QuoteTime.Length -ge 19) { $q.QuoteTime.Substring(11, 8) } else { $q.QuoteTime }
-        $lblTime.Text = '报价 ' + $shortTime + $flag
+        $lblTime.Text = '报价 ' + $shortTime + $Script:AlertFlag
         $tray.Text = ('工行积存金 {0:N2} 元/克 {1}' -f $q.Active, $q.QuoteTime)
     } catch {
         $lblTime.Text = '行情获取失败，稍后自动重试'
@@ -470,6 +498,31 @@ $timer.Interval = $Script:Config.IntervalMs
 $timer.Add_Tick({ Update-UI })
 
 if ($SelfTest -and $SelfTestLast -ge 0) { $Script:LastPrice = $SelfTestLast }
+if ($SelfTest -and $SelfTestReset) {
+    # 构造确定性场景：现价 100，低位预警线 200（当前处于低位预警）
+    $Script:LastPrice = 100.0
+    $Script:Config.LowAlert = 200.0; $Script:Config.LowAlertOn = $true
+    $Script:Config.HighAlert = $null; $Script:Config.HighAlertOn = $false
+    $Script:AlertState = 'low'; Apply-AlertLevel -Level 'low'
+    $before = if ($Script:BorderColor.ToArgb() -eq [Drawing.Color]::FromArgb(60, 200, 120).ToArgb()) { 'GREEN' } else { 'OTHER' }
+    # 修改设置后重置
+    Reset-AlertState
+    $afterReset = if ($Script:BorderColor.ToArgb() -eq [Drawing.Color]::FromArgb(72, 72, 84).ToArgb()) { 'NORMAL' } else { 'OTHER' }
+    $baseline = $Script:AlertState
+    # 同一区间再次刷新：状态未变，不应重新上色
+    $lvSame = Get-AlertLevel -Price 100.0
+    if ($lvSame -ne $Script:AlertState) { $Script:AlertState = $lvSame; Apply-AlertLevel -Level $lvSame }
+    $afterStill = if ($Script:BorderColor.ToArgb() -eq [Drawing.Color]::FromArgb(72, 72, 84).ToArgb()) { 'NORMAL' } else { 'RECOLORED' }
+    # 价格离开区间（150 仍低于200，用 300 离开）再回到 100：应重新上色
+    $lvOut = Get-AlertLevel -Price 300.0
+    if ($lvOut -ne $Script:AlertState) { $Script:AlertState = $lvOut; Apply-AlertLevel -Level $lvOut }
+    $lvBack = Get-AlertLevel -Price 100.0
+    if ($lvBack -ne $Script:AlertState) { $Script:AlertState = $lvBack; Apply-AlertLevel -Level $lvBack }
+    $afterReenter = if ($Script:BorderColor.ToArgb() -eq [Drawing.Color]::FromArgb(60, 200, 120).ToArgb()) { 'GREEN' } else { 'OTHER' }
+    ('RESET OK; before={0}; afterReset={1}; baseline={2}; afterStill={3}; afterReenter={4}' -f $before, $afterReset, $baseline, $afterStill, $afterReenter)
+    $timer.Dispose(); $tray.Visible = $false; $form.Dispose()
+    exit 0
+}
 if ($SelfTest -and $SelfTestTrend) {
     foreach ($t in @('S', 'U', 'D', 'S', 'U', 'D', 'S', 'U', 'D', 'S', 'U', 'D')) { Add-Trend -Trend $t }
 } else {
